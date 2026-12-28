@@ -1,0 +1,63 @@
+# Fork-only: keeps `main` as a clean mirror of ryanbr/noop and merges it into `fn`
+# (this fork's default branch). Every other workflow comes from upstream and is
+# kept disabled here, so the fork never builds or publishes releases by itself.
+name: fn sync upstream
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency: fn-sync-upstream
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Disable upstream workflows
+        run: |
+          gh api "repos/$REPO/actions/workflows" --paginate -q '.workflows[] | select(.state=="active") | select(.path != ".github/workflows/fn-sync-upstream.yml") | .id' |
+            while read -r id; do gh api -X PUT "repos/$REPO/actions/workflows/$id/disable" && echo "disabled $id"; done
+
+      - uses: actions/checkout@v4
+        with:
+          ref: fn
+          fetch-depth: 0
+
+      - name: Sync main from upstream and merge into fn
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/ryanbr/noop.git
+          git fetch --quiet upstream main
+          git fetch --quiet origin main
+          behind=$(git rev-list --count origin/main..upstream/main)
+          echo "main is $behind commit(s) behind upstream"
+          if [ "$behind" -gt 0 ]; then
+            # Fails when upstream touched .github/workflows (GITHUB_TOKEN cannot push those).
+            git push origin upstream/main:refs/heads/main
+          fi
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "fn already contains upstream/main"; exit 0
+          fi
+          git merge --no-edit upstream/main -m "Merge upstream ryanbr/noop main into fn"
+          git push origin HEAD:fn
+
+      - name: Open an issue when the sync needs a human
+        if: failure()
+        run: |
+          title="Upstream sync failed"
+          open=$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number -q 'length')
+          if [ "$open" = "0" ]; then
+            gh issue create -R "$REPO" --title "$title" --body "The daily sync could not fast-forward \`main\` or merge it into \`fn\`. Usual causes: upstream changed \`.github/workflows\` (the Actions token cannot push those) or a merge conflict. Fix locally: \`git fetch upstream && git push origin upstream/main:main && git switch fn && git merge upstream/main && git push\`. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi
